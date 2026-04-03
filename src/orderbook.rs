@@ -183,3 +183,183 @@ impl OrderBook {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_order(id: u64, side: Side, price: u64, qty: u64) -> Order {
+        Order {
+            id,
+            symbol: "BTC/USD".to_string(),
+            side,
+            price,
+            qty,
+            remaining_qty: qty,
+            timestamp: id,
+        }
+    }
+
+    #[test]
+    fn test_exact_fill() {
+        let mut book = OrderBook::new("BTC/USD".to_string());
+
+        book.add_order(make_order(1, Side::Sell, 100, 10));
+
+        let mut buy = make_order(2, Side::Buy, 100, 10);
+        let fills = book.match_order(&mut buy);
+
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].maker_order_id, 1);
+        assert_eq!(fills[0].taker_order_id, 2);
+        assert_eq!(fills[0].price, 100);
+        assert_eq!(fills[0].qty, 10);
+        assert_eq!(buy.remaining_qty, 0);
+        assert!(book.asks.is_empty());
+    }
+
+    #[test]
+    fn test_partial_fill_taker_larger() {
+        let mut book = OrderBook::new("BTC/USD".to_string());
+
+        book.add_order(make_order(1, Side::Sell, 100, 5));
+
+        let mut buy = make_order(2, Side::Buy, 100, 10);
+        let fills = book.match_order(&mut buy);
+
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].qty, 5);
+        assert_eq!(buy.remaining_qty, 5);
+        assert!(book.asks.is_empty());
+    }
+
+    #[test]
+    fn test_partial_fill_maker_larger() {
+        let mut book = OrderBook::new("BTC/USD".to_string());
+
+        book.add_order(make_order(1, Side::Sell, 100, 20));
+
+        let mut buy = make_order(2, Side::Buy, 100, 5);
+        let fills = book.match_order(&mut buy);
+
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].qty, 5);
+        assert_eq!(buy.remaining_qty, 0);
+        let remaining = book.asks.get(&100).unwrap().front().unwrap();
+        assert_eq!(remaining.remaining_qty, 15);
+    }
+
+    #[test]
+    fn test_price_priority() {
+        let mut book = OrderBook::new("BTC/USD".to_string());
+
+        book.add_order(make_order(1, Side::Sell, 102, 5));
+        book.add_order(make_order(2, Side::Sell, 100, 5));
+
+        let mut buy = make_order(3, Side::Buy, 105, 8);
+        let fills = book.match_order(&mut buy);
+
+        assert_eq!(fills.len(), 2);
+        assert_eq!(fills[0].price, 100);
+        assert_eq!(fills[0].qty, 5);
+        assert_eq!(fills[1].price, 102);
+        assert_eq!(fills[1].qty, 3);
+        assert_eq!(buy.remaining_qty, 0);
+    }
+
+    #[test]
+    fn test_time_priority_fifo() {
+        let mut book = OrderBook::new("BTC/USD".to_string());
+
+        book.add_order(make_order(1, Side::Sell, 100, 5));
+        book.add_order(make_order(2, Side::Sell, 100, 5));
+
+        let mut buy = make_order(3, Side::Buy, 100, 7);
+        let fills = book.match_order(&mut buy);
+
+        assert_eq!(fills.len(), 2);
+        assert_eq!(fills[0].maker_order_id, 1);
+        assert_eq!(fills[0].qty, 5);
+        assert_eq!(fills[1].maker_order_id, 2);
+        assert_eq!(fills[1].qty, 2);
+    }
+
+    #[test]
+    fn test_no_match_price_too_low() {
+        let mut book = OrderBook::new("BTC/USD".to_string());
+
+        book.add_order(make_order(1, Side::Sell, 100, 10));
+
+        let mut buy = make_order(2, Side::Buy, 99, 10);
+        let fills = book.match_order(&mut buy);
+
+        assert!(fills.is_empty());
+        assert_eq!(buy.remaining_qty, 10);
+    }
+
+    #[test]
+    fn test_sell_matches_bids() {
+        let mut book = OrderBook::new("BTC/USD".to_string());
+
+        book.add_order(make_order(1, Side::Buy, 100, 5));
+        book.add_order(make_order(2, Side::Buy, 102, 5));
+
+        // Sell at 99 — should match highest bid (102) first
+        let mut sell = make_order(3, Side::Sell, 99, 8);
+        let fills = book.match_order(&mut sell);
+
+        assert_eq!(fills.len(), 2);
+        assert_eq!(fills[0].price, 102); // highest bid first
+        assert_eq!(fills[0].qty, 5);
+        assert_eq!(fills[1].price, 100);
+        assert_eq!(fills[1].qty, 3);
+        assert_eq!(sell.remaining_qty, 0);
+    }
+
+    #[test]
+    fn test_snapshot_ordering() {
+        let mut book = OrderBook::new("BTC/USD".to_string());
+
+        book.add_order(make_order(1, Side::Buy, 98, 10));
+        book.add_order(make_order(2, Side::Buy, 100, 5));
+        book.add_order(make_order(3, Side::Sell, 102, 8));
+        book.add_order(make_order(4, Side::Sell, 105, 3));
+
+        let snap = book.snapshot();
+
+        assert_eq!(snap.bids[0].price, 100);
+        assert_eq!(snap.bids[1].price, 98);
+
+        assert_eq!(snap.asks[0].price, 102);
+        assert_eq!(snap.asks[1].price, 105);
+    }
+
+    #[test]
+    fn test_multi_level_sweep() {
+        let mut book = OrderBook::new("BTC/USD".to_string());
+
+        book.add_order(make_order(1, Side::Sell, 100, 2));
+        book.add_order(make_order(2, Side::Sell, 101, 3));
+        book.add_order(make_order(3, Side::Sell, 102, 5));
+
+        let mut buy = make_order(4, Side::Buy, 102, 10);
+        let fills = book.match_order(&mut buy);
+
+        assert_eq!(fills.len(), 3);
+        assert_eq!(fills.iter().map(|f| f.qty).sum::<u64>(), 10);
+        assert_eq!(buy.remaining_qty, 0);
+        assert!(book.asks.is_empty());
+    }
+
+    #[test]
+    fn test_trades_at_maker_price() {
+        let mut book = OrderBook::new("BTC/USD".to_string());
+
+        book.add_order(make_order(1, Side::Sell, 100, 10));
+
+        let mut buy = make_order(2, Side::Buy, 105, 5);
+        let fills = book.match_order(&mut buy);
+
+        assert_eq!(fills[0].price, 100);
+    }
+}
